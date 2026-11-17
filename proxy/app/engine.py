@@ -15,15 +15,18 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import ssl
 import time
 from collections import deque
 from dataclasses import dataclass, field
+
+from .tlsio import open_bio_tls_connection
 
 BUFFER_LIMIT = 64 * 1024   # 每方向应用缓冲上限
 READ_CHUNK = 16 * 1024     # 单次 read() 最大字节数
 TAIL_KEEP = 4096           # 下行数据尾部保留长度（回执预览）
 HISTORY_MAX = 100          # 历史连接保留条数
-CONNECT_TIMEOUT = 15.0     # 连接目标的超时
+CONNECT_TIMEOUT = 15.0     # 连接目标（含 TLS 握手）的超时
 
 
 @dataclass
@@ -34,6 +37,22 @@ class ProxyConfig:
     target_port: int = 9000
     up_delay_ms: float = 300.0    # 客户端 -> 目标
     down_delay_ms: float = 300.0  # 目标 -> 客户端
+    # 目标侧 TLS（四个字段随同一份配置一起快照，保证新连接的目标、TLS 开关、
+    # 服务端名称与受信 CA 来自同一次已保存配置）
+    tls_enabled: bool = False
+    tls_server_name: str = ""     # SNI 与证书主机名校验名
+    tls_ca_pem: str = ""          # 受信 CA 的 PEM（可含多张证书）
+
+
+def build_tls_context(ca_pem: str) -> ssl.SSLContext:
+    """仅信任给定 PEM 的客户端 SSLContext：强制校验证书链与主机名，
+    不加载系统默认 CA，不存在任何回退明文路径。"""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_verify_locations(cadata=ca_pem)
+    return ctx
 
 
 @dataclass
@@ -52,6 +71,8 @@ class ConnInfo:
     ended_at: float | None = None
     state: str = "active"  # active | closed | error
     error: str | None = None
+    tls: bool = False          # 该连接到目标是否启用 TLS
+    tls_server_name: str = ""  # 实际校验所用的服务端名称
     up: DirectionStats = field(default_factory=DirectionStats)    # 客户端 -> 目标
     down: DirectionStats = field(default_factory=DirectionStats)  # 目标 -> 客户端
     downlink_tail: bytes = b""  # 下行数据尾部（回执预览）
@@ -124,6 +145,7 @@ class DirectionPump:
             self._queue.popleft()
             if chunk is None:
                 # 该向待发字节已全部写出 -> 转发半关闭
+                # 明文走 TCP write_eof；TLS writer 的 write_eof 是 close_notify
                 try:
                     if self.writer.can_write_eof():
                         self.writer.write_eof()
@@ -162,14 +184,50 @@ class Connection:
     async def run(self):
         info = self.info
         cfg = info.cfg
+        info.tls = cfg.tls_enabled
+        info.tls_server_name = cfg.tls_server_name if cfg.tls_enabled else ""
+        ssl_ctx = None
+        server_hostname = None
+        if cfg.tls_enabled:
+            # 握手前构建仅信任所粘贴 CA 的上下文；构建失败（PEM 非法等）直接
+            # 失败，绝不回退明文，也不启动任何泵 -> 不会转发客户端上传字节。
+            try:
+                ssl_ctx = build_tls_context(cfg.tls_ca_pem)
+            except Exception as exc:
+                info.state = "error"
+                info.error = f"TLS trust material invalid: {type(exc).__name__}: {exc}"
+                self._close(self.client_writer)
+                await self._wait_closed(self.client_writer)
+                info.ended_at = time.time()
+                return
+            # SNI 与证书主机名均使用网页填写的服务端名称；连接地址仍是目标地址
+            server_hostname = cfg.tls_server_name or cfg.target_host
         try:
-            self.target_reader, self.target_writer = await asyncio.wait_for(
-                asyncio.open_connection(cfg.target_host, cfg.target_port),
-                timeout=CONNECT_TIMEOUT,
-            )
+            # wait_for 同时覆盖 TCP 建连与 TLS 握手；握手/证书链/主机名校验
+            # 失败在此抛出，泵任务尚未创建，没有任何上传字节被转发
+            if ssl_ctx is not None:
+                # 自研 BIO TLS：支持 close_notify 半关闭后继续读回执
+                self.target_reader, self.target_writer = await asyncio.wait_for(
+                    open_bio_tls_connection(
+                        cfg.target_host, cfg.target_port,
+                        ssl_ctx, server_hostname),
+                    timeout=CONNECT_TIMEOUT,
+                )
+            else:
+                self.target_reader, self.target_writer = await asyncio.wait_for(
+                    asyncio.open_connection(
+                        cfg.target_host, cfg.target_port),
+                    timeout=CONNECT_TIMEOUT,
+                )
         except Exception as exc:
             info.state = "error"
-            info.error = f"connect target {cfg.target_host}:{cfg.target_port} failed: {exc}"
+            kind = "TLS handshake" if cfg.tls_enabled else "connect target"
+            info.error = (
+                f"{kind} {cfg.target_host}:{cfg.target_port}"
+                f" (server_name={server_hostname}) failed: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            # 不降级：直接关闭客户端侧连接，不尝试明文重连
             self._close(self.client_writer)
             await self._wait_closed(self.client_writer)
             info.ended_at = time.time()
@@ -289,6 +347,8 @@ class DelayProxy:
                 "state": info.state,
                 "error": info.error,
                 "target": f"{info.cfg.target_host}:{info.cfg.target_port}",
+                "tls": info.tls,
+                "tls_server_name": info.tls_server_name,
                 "up_delay_ms": info.cfg.up_delay_ms,
                 "down_delay_ms": info.cfg.down_delay_ms,
                 "started_at": info.started_at,

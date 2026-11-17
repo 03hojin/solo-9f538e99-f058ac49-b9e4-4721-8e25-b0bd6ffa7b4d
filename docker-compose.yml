@@ -1,4 +1,11 @@
 services:
+  # 一次性 init：生成两套测试 CA 与接收端证书到共享卷 /certs
+  certs-init:
+    build: ./certs
+    volumes:
+      - certs:/certs
+
+  # 明文接收端（保留原始行为；代理默认目标）
   receiver:
     build: ./receiver
     environment:
@@ -6,17 +13,60 @@ services:
     expose:
       - "9000"
 
+  # TLS 接收端：证书由 testca 签发（网页粘贴 testca.ca.pem 即可成功）
+  receiver-tls:
+    build: ./receiver
+    environment:
+      PORT: "9443"
+      TLS_CERT: /certs/receiver.full.pem
+      TLS_KEY: /certs/receiver.key.pem
+    expose:
+      - "9443"
+    volumes:
+      - certs:/certs:ro
+    depends_on:
+      certs-init:
+        condition: service_completed_successfully
+
+  # TLS 接收端（另一套独立 CA otherca）：用于切换信任材料，验证不信任即失败
+  receiver-tls-other:
+    build: ./receiver
+    environment:
+      PORT: "9444"
+      TLS_CERT: /certs/other-receiver.full.pem
+      TLS_KEY: /certs/other-receiver.key.pem
+    expose:
+      - "9444"
+    volumes:
+      - certs:/certs:ro
+    depends_on:
+      certs-init:
+        condition: service_completed_successfully
+
   proxy:
     build: ./proxy
     environment:
       LISTEN_HOST: 0.0.0.0
       LISTEN_PORT: "7000"        # TCP 延迟代理监听端口
-      TARGET_HOST: receiver      # 目标地址（可在网页上改）
+      TARGET_HOST: receiver      # 默认目标（明文，可在网页上改）
       TARGET_PORT: "9000"
       UP_DELAY_MS: "300"         # 上行延迟：客户端 -> 目标
       DOWN_DELAY_MS: "300"       # 下行延迟：目标 -> 客户端
+      TEST_CA_DIR: /certs        # 测试 CA 目录（网页一键填充）
+      # 如需启动即默认 TLS，可改目标为 receiver-tls:9443 并设置：
+      #   TLS_ENABLED: "true"
+      #   TLS_SERVER_NAME: "receiver-tls"
+      #   TLS_CA_PEM_FILE 不支持，CA 请在网页粘贴（见 /api/test-cas）
     ports:
       - "8000:8000"              # 网页 / API
       - "7000:7000"              # TCP 延迟代理（可直接对接设备/客户端）
+    volumes:
+      - certs:/certs:ro
     depends_on:
-      - receiver
+      certs-init:
+        condition: service_completed_successfully
+      receiver:
+        condition: service_started
+
+volumes:
+  certs:

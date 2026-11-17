@@ -39,6 +39,16 @@ pre { background: #f7f7f7; padding: 10px; border-radius: 6px; white-space: pre-w
 </div>
 
 <div class="card">
+  <h2>目标侧 TLS（仅向身份可信的接收端发送上传）</h2>
+  <div><label>启用 TLS</label><input type="checkbox" id="tls_enabled"> <span class="muted">关闭时保留原明文行为；开启后强制校验证书链与服务端名称，校验失败不转发上传字节、不降级明文</span></div>
+  <div><label>服务端名称</label><input id="tls_server_name" size="40" placeholder="例如 receiver-tls（SNI 与证书主机名校验名，可与目标地址不同）"></div>
+  <div style="margin-top:6px"><label>受信 CA (PEM)</label></div>
+  <div><textarea id="tls_ca_pem" rows="7" style="width:92%; font-family:monospace; font-size:12px" placeholder="粘贴受信 CA 的 PEM（-----BEGIN CERTIFICATE-----），可含多张证书"></textarea></div>
+  <div style="margin-top:6px"><label>测试 CA</label><span id="testCaBtns" class="muted">加载中…</span></div>
+  <div class="muted" style="margin-top:6px">保存前会校验 PEM 材料与服务端名称；校验失败返回错误且<strong>保留原配置不变</strong>。TLS 开关、名称、CA 与目标地址同属一份配置，对之后建立的连接整体生效。</div>
+</div>
+
+<div class="card">
   <h2>上传试传（浏览器 → 本服务 → 经延迟代理 → 目标，读取回执）</h2>
   <input type="file" id="file"> <button id="upBtn">开始试传</button> <span id="upStatus"></span>
   <pre id="upResult" style="display:none"></pre>
@@ -66,9 +76,28 @@ async function loadConfig() {
   const c = d.config;
   for (const k of ["listen_host","listen_port","target_host","target_port","up_delay_ms","down_delay_ms"])
     $(k).value = c[k];
+  $("tls_enabled").checked = !!c.tls_enabled;
+  $("tls_server_name").value = c.tls_server_name || "";
+  $("tls_ca_pem").value = c.tls_ca_pem || "";
   $("cfgStatus").innerHTML = d.listening
-    ? `<span class="ok">● 监听中 ${esc(c.listen_host)}:${c.listen_port} → ${esc(c.target_host)}:${c.target_port}</span>`
+    ? `<span class="ok">● 监听中 ${esc(c.listen_host)}:${c.listen_port} → ${esc(c.target_host)}:${c.target_port}${c.tls_enabled ? " · TLS(" + esc(c.tls_server_name) + ")" : " · 明文"}</span>`
     : `<span class="err">● 未监听：${esc(d.listen_error || "未启动")}</span>`;
+}
+
+async function loadTestCas() {
+  try {
+    const d = await (await fetch("/api/test-cas")).json();
+    const wrap = $("testCaBtns");
+    if (!d.cas.length) { wrap.textContent = "未发现测试 CA（本地裸跑时可用 certs/gen-test-certs.sh 生成）"; return; }
+    wrap.innerHTML = d.cas.map(ca =>
+      `<button type="button" data-ca="${esc(ca.name)}" style="padding:2px 8px;font-size:12px">填充 ${esc(ca.name)}</button>`).join(" ");
+    wrap.querySelectorAll("button").forEach(btn => btn.onclick = () => {
+      const ca = d.cas.find(x => x.name === btn.dataset.ca);
+      $("tls_ca_pem").value = ca.pem;
+    });
+  } catch (e) {
+    $("testCaBtns").textContent = "测试 CA 加载失败";
+  }
 }
 
 async function saveConfig() {
@@ -79,28 +108,39 @@ async function saveConfig() {
     target_port: +$("target_port").value,
     up_delay_ms: +$("up_delay_ms").value,
     down_delay_ms: +$("down_delay_ms").value,
+    tls_enabled: $("tls_enabled").checked,
+    tls_server_name: $("tls_server_name").value.trim(),
+    tls_ca_pem: $("tls_ca_pem").value.trim(),
   };
   $("cfgStatus").textContent = "保存中…";
   try {
     const r = await fetch("/api/config", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
     const d = await r.json();
-    if (!r.ok) throw new Error(JSON.stringify(d));
+    if (!r.ok) {
+      // 校验失败：服务端未改动配置，重新拉取并回显原配置（表单也还原）
+      const detail = d && d.detail ? d.detail : JSON.stringify(d);
+      $("cfgStatus").innerHTML = `<span class="err">保存被拒绝，原配置保留：${esc(detail)}</span>`;
+      await loadConfig();
+      return;
+    }
     $("cfgStatus").innerHTML = d.listening
-      ? `<span class="ok">已保存，监听中 ${esc(d.config.listen_host)}:${d.config.listen_port} → ${esc(d.config.target_host)}:${d.config.target_port}</span>`
+      ? `<span class="ok">已保存，监听中 ${esc(d.config.listen_host)}:${d.config.listen_port} → ${esc(d.config.target_host)}:${d.config.target_port}${d.config.tls_enabled ? " · TLS(" + esc(d.config.tls_server_name) + ")" : " · 明文"}</span>`
       : `<span class="err">已保存，但监听失败：${esc(d.listen_error)}</span>`;
   } catch (e) {
     $("cfgStatus").innerHTML = `<span class="err">保存失败：${esc(e.message)}</span>`;
   }
 }
 
-const HEAD = `<tr><th>ID</th><th>状态</th><th>客户端</th><th>目标</th>` +
+const HEAD = `<tr><th>ID</th><th>状态</th><th>客户端</th><th>目标</th><th>TLS</th>` +
   `<th>上行字节</th><th>下行字节</th><th>上行缓冲<br>当前/峰值</th><th>下行缓冲<br>当前/峰值</th>` +
   `<th>延迟ms<br>上/下</th><th>回执（下行尾部）</th><th>开始</th><th>结束</th><th>错误</th></tr>`;
 
 function connRow(c) {
   const receipt = (c.receipt || "").slice(-160);
+  const tls = c.tls ? `TLS<br><span class="muted">${esc(c.tls_server_name || "")}</span>`
+                    : `<span class="muted">明文</span>`;
   return `<tr><td>${c.id}</td><td><span class="pill st-${c.state}">${c.state}</span></td>` +
-    `<td>${esc(c.client)}</td><td>${esc(c.target)}</td>` +
+    `<td>${esc(c.client)}</td><td>${esc(c.target)}</td><td>${tls}</td>` +
     `<td class="num">${fmtNum(c.up.bytes)}</td><td class="num">${fmtNum(c.down.bytes)}</td>` +
     `<td class="num">${fmtNum(c.up.queued)} / ${fmtNum(c.up.peak)}</td>` +
     `<td class="num">${fmtNum(c.down.queued)} / ${fmtNum(c.down.peak)}</td>` +
@@ -137,7 +177,7 @@ async function doUpload() {
     el.textContent = JSON.stringify(d, null, 2);
     $("upStatus").innerHTML = d.ok
       ? `<span class="ok">完成：${fmtNum(d.bytes_sent)} 字节，${d.duration_ms} ms，回执：${esc(d.receipt || "")}</span>`
-      : `<span class="err">失败：${esc(d.error || ("HTTP " + r.status))}</span>`;
+      : `<span class="err">失败：${esc(d.error || ("HTTP " + r.status))}${d.proxy_error ? "（代理记录：" + esc(d.proxy_error) + "）" : ""}</span>`;
   } catch (e) {
     $("upStatus").innerHTML = `<span class="err">请求失败：${esc(e.message)}</span>`;
   } finally {
@@ -155,6 +195,7 @@ $("saveBtn").onclick = saveConfig;
 $("upBtn").onclick = doUpload;
 $("clearBtn").onclick = clearHistory;
 loadConfig();
+loadTestCas();
 refresh();
 setInterval(refresh, 1000);
 </script>
